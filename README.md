@@ -79,6 +79,16 @@ kubectl -n ledgerline set env deploy/psp-sim PSP_ERROR_RATE=1      # every charg
 | `docs/adr/` | Architecture decision records |
 | `docs/evidence/` | Captured proof (traces, test output) behind each gate |
 
+## Decisions
+
+| ADR | Decision |
+| --- | --- |
+| [001](docs/adr/001-local-platform-kind-ko.md) | kind + ko as the local platform |
+| [002](docs/adr/002-transactional-outbox.md) | Payment and its event in one transaction (outbox) |
+| [003](docs/adr/003-provider-outcomes.md) | A provider timeout is unknown, not failed |
+| [004](docs/adr/004-tracing.md) | OpenTelemetry → Collector → Jaeger; tracing never breaks payments |
+| [005](docs/adr/005-claude-code-hooks.md) | What the Claude Code hooks block on |
+
 ## Stack
 
 Go 1.27 · Kubernetes (kind) · ko · PostgreSQL (CloudNativePG) ·
