@@ -25,6 +25,7 @@ Jaeger is in-memory: capture any trace evidence into `docs/evidence/` before tea
 ## When a change is done
 
 - Go code: `go vet ./...` and `go test -race ./...` pass. A Stop hook runs the tests at the end of every turn while Go files differ from `origin/main`; Go's test cache keeps an unchanged re-run at ~0.4 s (single sample).
+- Money paths (`services/payments/`, the ledger, `migrations/`, anything touching idempotency or the outbox) start with a failing test. Paste its failure before writing the implementation, then its pass. A test written after the code tends to just confirm what the code does; seeing it fail first proves it can catch the bug.
 - Anything that touches the running platform: `./scripts/smoke.sh` and `./scripts/trace.sh` pass against a fresh bring-up. Paste their final lines into the session.
 - A design decision gets an ADR in `docs/adr/` (next free number).
 - Migrations: never edit one that has been applied (anything on `main`); add a new numbered file. `migrate.sh` skips applied files by name, so an edit silently never runs on an existing database, and `e2e` starts from an empty one, so it can't catch that. Each file runs in one transaction, so nothing that can't run inside one (e.g. `CREATE INDEX CONCURRENTLY`).
@@ -43,5 +44,6 @@ PRs are squash-merged, so each PR becomes one commit on `main`: the PR title is 
 
 ## Writing
 
+- Domain terms mean what `docs/glossary.md` says. Use those words in code, commits and docs, and don't invent synonyms. A new term gets an entry there before it's used.
 - Numbers, not adjectives: latency, memory, time to detect, time to recover. Say when a number is a single sample.
 - Regulation: cite EUR-Lex article numbers (DORA = Reg. (EU) 2022/2554, CRA = Reg. (EU) 2024/2847). Write "maps to" or "provides evidence for", not "compliant". Write "EU DORA" in full, because "DORA metrics" is an unrelated DevOps term.
