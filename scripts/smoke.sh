@@ -58,18 +58,48 @@ start_pf() {
 provider() {
   kubectl -n "$NS" set env deploy/psp-sim "PSP_LATENCY_MS=$1" "PSP_ERROR_RATE=$2" >/dev/null
   kubectl -n "$NS" rollout status deploy/psp-sim --timeout=120s >/dev/null
+  wait_endpoints psp-sim
+}
 
+# wait_endpoints <app>
+#
+# Wait until the Service routes to exactly the Deployment's desired pods: that
+# many pods exist (none left Terminating) and that many endpoints are ready.
+# Why `rollout status` alone is not enough: see provider() above.
+wait_endpoints() {
+  local app=$1 want pods ready
+  want=$(kubectl -n "$NS" get deploy "$app" -o jsonpath='{.spec.replicas}')
   for _ in $(seq 1 120); do
-    local pods ready
-    pods=$(kubectl -n "$NS" get pods -l app=psp-sim --no-headers 2>/dev/null | wc -l)
-    ready=$(kubectl -n "$NS" get endpointslices -l kubernetes.io/service-name=psp-sim \
+    pods=$(kubectl -n "$NS" get pods -l "app=$app" --no-headers 2>/dev/null | wc -l)
+    ready=$(kubectl -n "$NS" get endpointslices -l "kubernetes.io/service-name=$app" \
              -o jsonpath='{range .items[*].endpoints[*]}{.conditions.ready}{"\n"}{end}' 2>/dev/null \
              | grep -c true)
-    [[ "$pods" == "1" && "$ready" == "1" ]] && return 0
+    [[ "$pods" == "$want" && "$ready" == "$want" ]] && return 0
     sleep 0.5
   done
-  echo "psp-sim endpoints never settled to a single ready pod" >&2
+  echo "$app endpoints never settled to $want ready pod(s)" >&2
   return 1
+}
+
+# Ready endpoints are still not proof that traffic gets through: kube-proxy
+# applies EndpointSlice changes in batches (minSyncPeriod, 1s by default), and
+# until it does, the ClusterIP has no backend and a connection is refused. A
+# fresh bring-up lost that race in CI: the first payment got a 502 ("connect:
+# connection refused" to the payments ClusterIP), and a request 0.4 s later
+# got 201.
+#
+# So probe the real path, gateway -> payments, with a request payments rejects
+# before doing anything: no Idempotency-Key -> 400 (services/payments/
+# handler.go), no body read, no database. 400 means routed; 502 means not yet.
+wait_payments_route() {
+  local code=""
+  for _ in $(seq 1 60); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://localhost:$GW_PORT/v1/payments")
+    [[ "$code" == "400" ]] && return 0
+    sleep 0.5
+  done
+  echo "gateway -> payments never became routable (last status: $code)" >&2
+  exit 1
 }
 
 q() { kubectl -n "$NS" exec pg-1 -c postgres -- \
@@ -88,7 +118,12 @@ jsonf() { sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p" <<<"$1"; }
 BODY_A='{"account_id":"acct_1","amount_cents":1250,"currency":"EUR"}'
 BODY_B='{"account_id":"acct_1","amount_cents":9999,"currency":"EUR"}'
 
+# up.sh returns seconds after payments and psp-sim rolled out, so the same
+# settling applies before the first payment as after every provider() change.
+wait_endpoints payments || exit 1
+wait_endpoints psp-sim || exit 1
 start_pf
+wait_payments_route
 
 # ===========================================================================
 head1 "A. Healthy provider: charge succeeds"
