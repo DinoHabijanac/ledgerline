@@ -3,9 +3,11 @@ package httpx
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -60,5 +62,103 @@ func TestLogRequestsIncludesTraceID(t *testing.T) {
 	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/payments", nil))
 	if strings.Contains(buf.String(), "trace_id") {
 		t.Errorf("untraced request logged a trace_id: %s", buf.String())
+	}
+}
+
+// EnvOr treats an empty variable the same as an unset one. os.Getenv can't
+// tell the two apart, so `PORT=` in a manifest falls back to the default
+// rather than producing ":" as a listen address.
+func TestEnvOr(t *testing.T) {
+	const key = "LEDGERLINE_HTTPX_TEST_KEY"
+	const def = "fallback"
+
+	tests := []struct {
+		name  string
+		set   bool // false: the variable is unset
+		value string
+		want  string
+	}{
+		{name: "set", set: true, value: "http://psp-sim", want: "http://psp-sim"},
+		{name: "unset", set: false, want: def},
+		{name: "empty counts as unset", set: true, value: "", want: def},
+		{name: "spaces kept", set: true, value: "  a b  ", want: "  a b  "},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// t.Setenv restores the old value on cleanup, including after
+			// the Unsetenv below. It also forbids t.Parallel, which is why
+			// nothing in this file runs in parallel.
+			t.Setenv(key, tc.value)
+			if !tc.set {
+				if err := os.Unsetenv(key); err != nil {
+					t.Fatalf("%s: unsetenv: %v", tc.name, err)
+				}
+			}
+			if got := EnvOr(key, def); got != tc.want {
+				t.Errorf("%s: EnvOr = %q, want %q", tc.name, got, tc.want)
+			}
+		})
+	}
+}
+
+// Every request produces exactly one log line whose status matches what the
+// client received. A handler that never calls WriteHeader still gets 200, so
+// the recorder must default to it.
+func TestLogRequestsStatusAndFields(t *testing.T) {
+	tests := []struct {
+		name   string
+		method string
+		path   string
+		next   http.HandlerFunc
+		want   int
+	}{
+		{"explicit 201", http.MethodPost, "/v1/payments",
+			func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusCreated) }, 201},
+		{"explicit 404", http.MethodGet, "/v1/payments/missing",
+			func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) }, 404},
+		{"explicit 500", http.MethodPost, "/v1/refunds",
+			func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }, 500},
+		{"write without WriteHeader", http.MethodGet, "/healthz",
+			func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) }, 200},
+		{"writes nothing", http.MethodGet, "/readyz",
+			func(w http.ResponseWriter, r *http.Request) {}, 200},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&buf, nil))
+			rec := httptest.NewRecorder()
+
+			LogRequests(logger, tc.next).ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, nil))
+
+			if rec.Code != tc.want {
+				t.Errorf("%s: client got status %d, want %d", tc.name, rec.Code, tc.want)
+			}
+
+			lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+			if len(lines) != 1 {
+				t.Fatalf("%s: got %d log lines, want 1: %q", tc.name, len(lines), buf.String())
+			}
+			var entry map[string]any
+			if err := json.Unmarshal([]byte(lines[0]), &entry); err != nil {
+				t.Fatalf("%s: log line is not JSON: %v: %s", tc.name, err, lines[0])
+			}
+
+			// encoding/json decodes every JSON number into float64.
+			wantFields := map[string]any{
+				"msg":    "request",
+				"method": tc.method,
+				"path":   tc.path,
+				"status": float64(tc.want),
+			}
+			for k, want := range wantFields {
+				if got := entry[k]; got != want {
+					t.Errorf("%s: log %q = %v, want %v", tc.name, k, got, want)
+				}
+			}
+			if d, ok := entry["duration_ms"].(float64); !ok || d < 0 {
+				t.Errorf("%s: log duration_ms = %v, want a number >= 0", tc.name, entry["duration_ms"])
+			}
+		})
 	}
 }
