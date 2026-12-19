@@ -1,16 +1,30 @@
 package telemetry
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"go.opentelemetry.io/otel/trace"
 )
+
+func preserveGlobals(t *testing.T) {
+	t.Helper()
+	prevTP, prevProp := otel.GetTracerProvider(), otel.GetTextMapPropagator()
+	t.Cleanup(func() {
+		otel.SetTracerProvider(prevTP)
+		otel.SetTextMapPropagator(prevProp)
+	})
+}
 
 // installRecorder swaps the global tracer provider for one that keeps finished
 // spans in memory, so a test can inspect exactly what would have been sent to
@@ -31,6 +45,43 @@ func installRecorder(t *testing.T) *tracetest.InMemoryExporter {
 		otel.SetTextMapPropagator(prevProp)
 	})
 	return exp
+}
+
+type recordedRequest struct {
+	method      string
+	path        string
+	contentType string
+	body        []byte
+}
+
+type requestRecorder struct {
+	mu       sync.Mutex
+	requests []recordedRequest
+}
+
+func (r *requestRecorder) handler(w http.ResponseWriter, req *http.Request) {
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		http.Error(w, "read request body", http.StatusInternalServerError)
+		return
+	}
+	r.mu.Lock()
+	r.requests = append(r.requests, recordedRequest{
+		method:      req.Method,
+		path:        req.URL.Path,
+		contentType: req.Header.Get("Content-Type"),
+		body:        body,
+	})
+	r.mu.Unlock()
+	w.WriteHeader(http.StatusOK)
+}
+
+func (r *requestRecorder) snapshot() []recordedRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	requests := make([]recordedRequest, len(r.requests))
+	copy(requests, r.requests)
+	return requests
 }
 
 // The whole point of distributed tracing in one test: a client span in
@@ -108,12 +159,108 @@ func TestProbesAreNotTraced(t *testing.T) {
 // export. This is what keeps `go run` and CI working without infrastructure.
 func TestSetupWithoutCollectorIsANoop(t *testing.T) {
 	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+	preserveGlobals(t)
 	shutdown, err := Setup(context.Background(), "test")
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
+	if shutdown == nil {
+		t.Fatal("Setup returned a nil shutdown function")
+	}
 	if err := shutdown(context.Background()); err != nil {
 		t.Errorf("shutdown: %v", err)
+	}
+
+	spanContext := trace.NewSpanContext(trace.SpanContextConfig{
+		TraceID:    trace.TraceID{1},
+		SpanID:     trace.SpanID{1},
+		TraceFlags: trace.FlagsSampled,
+	})
+	ctx := trace.ContextWithSpanContext(context.Background(), spanContext)
+	carrier := propagation.MapCarrier{}
+	otel.GetTextMapPropagator().Inject(ctx, carrier)
+	if got := carrier.Get("traceparent"); len(got) != 55 || !strings.HasPrefix(got, "00-") {
+		t.Errorf("traceparent = %q, want a W3C Trace Context header", got)
+	}
+}
+
+func TestSetupWithCollectorExportsOnShutdown(t *testing.T) {
+	preserveGlobals(t)
+	recorder := &requestRecorder{}
+	srv := httptest.NewServer(http.HandlerFunc(recorder.handler))
+	t.Cleanup(srv.Close)
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", srv.URL)
+
+	service := "telemetry-test-flush"
+	shutdown, err := Setup(context.Background(), service)
+	if err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	if shutdown == nil {
+		t.Fatal("Setup returned a nil shutdown function")
+	}
+	shutdownCalled := false
+	t.Cleanup(func() {
+		if !shutdownCalled {
+			if err := shutdown(context.Background()); err != nil {
+				t.Errorf("shutdown: %v", err)
+			}
+		}
+	})
+
+	_, span := otel.Tracer("telemetry-test").Start(context.Background(), "flush")
+	span.End()
+
+	if err := shutdown(context.Background()); err != nil {
+		t.Fatalf("shutdown: %v", err)
+	}
+	shutdownCalled = true
+
+	requests := recorder.snapshot()
+	if len(requests) == 0 {
+		t.Fatal("collector received no requests after shutdown")
+	}
+	for _, req := range requests {
+		if req.method != http.MethodPost || req.path != "/v1/traces" {
+			t.Errorf("collector request = %s %s, want POST /v1/traces", req.method, req.path)
+		}
+		if req.contentType != "application/x-protobuf" {
+			t.Errorf("Content-Type = %q, want application/x-protobuf", req.contentType)
+		}
+		if !bytes.Contains(req.body, []byte(service)) {
+			t.Errorf("request body does not contain service name %q", service)
+		}
+	}
+}
+
+func TestSetupWithCollectorBuffersUntilShutdown(t *testing.T) {
+	preserveGlobals(t)
+	recorder := &requestRecorder{}
+	srv := httptest.NewServer(http.HandlerFunc(recorder.handler))
+	t.Cleanup(srv.Close)
+	t.Setenv("OTEL_EXPORTER_OTLP_ENDPOINT", srv.URL)
+
+	shutdown, err := Setup(context.Background(), "telemetry-test-buffer")
+	if err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	if shutdown == nil {
+		t.Fatal("Setup returned a nil shutdown function")
+	}
+	t.Cleanup(func() {
+		if err := shutdown(context.Background()); err != nil {
+			t.Errorf("shutdown: %v", err)
+		}
+		if requests := recorder.snapshot(); len(requests) == 0 {
+			t.Error("collector received no requests after cleanup shutdown")
+		}
+	})
+
+	_, span := otel.Tracer("telemetry-test").Start(context.Background(), "buffer")
+	span.End()
+
+	if requests := recorder.snapshot(); len(requests) != 0 {
+		t.Fatalf("collector received %d requests before shutdown, want 0", len(requests))
 	}
 }
 
